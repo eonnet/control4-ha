@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime
 import math
 from typing import Any
+from urllib.parse import quote, unquote
 
 from homeassistant.components.media_player import (
     BrowseError,
@@ -14,9 +17,13 @@ from homeassistant.components.media_player import (
     MediaPlayerEntityFeature,
     MediaPlayerState,
     MediaType,
+    RepeatMode,
+    SearchMedia,
+    SearchMediaQuery,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import Control4Runtime
@@ -26,7 +33,20 @@ from .transport.commands import UnsupportedCommand
 from .transport.events import NormalizedEvent, normalize_rest_variables
 from .transport.favorites import RoomTuneInCatalog, TuneInFavorite
 from .transport.playlists import RoomTidalCatalog, TidalPlaylist
+from .transport.rest import DirectorRestError
+from .transport.tidal_browse import (
+    MAX_TIDAL_BROWSE_DEPTH,
+    TIDAL_BROWSE_LINK_SCREENS,
+    TIDAL_BROWSE_TABS,
+    TIDAL_BROWSE_TRACK_TYPE,
+    TIDAL_SEARCH_FILTERS,
+    TidalBrowseItem,
+    TidalBrowser,
+    valid_tidal_browse_id,
+    valid_tidal_search,
+)
 from .transport.sources import RoomSource
+from .transport.tidal_queue import RoomTidalQueue, tidal_queue_update
 
 
 CONTROL4_ROOT_TYPE = "control4_root"
@@ -36,7 +56,17 @@ TIDAL_ROOT_TYPE = "control4_tidal"
 TIDAL_ACCOUNT_TYPE = "control4_tidal_account"
 TUNEIN_ROOT_TYPE = "control4_tunein"
 TUNEIN_SOURCE_TYPE = "control4_tunein_source"
+TIDAL_QUEUE_ITEM_TYPE = "control4_tidal_queue_item"
+TIDAL_BROWSE_TYPE = "control4_tidal_browse"
+MAX_TIDAL_BROWSE_TITLES = 2000
+# play_media types for the queue item's other actions; the media ID is its entry ID.
+TIDAL_QUEUE_ACTION_TYPES = {
+    "control4_tidal_queue_remove": "RemoveFromQueue",
+    "control4_tidal_track_radio": "TrackRadio",
+    "control4_tidal_artist_radio": "ArtistRadio",
+}
 VOLUME_CONFIRMATION_TIMEOUT = 8.0
+TIDAL_UP_NEXT_COUNT = 50
 
 
 async def async_setup_entry(
@@ -53,6 +83,9 @@ async def async_setup_entry(
 class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
     """Expose only commands supported by this room's Director metadata."""
 
+    # The up-next list changes every track; keep it out of the recorder.
+    _unrecorded_attributes = frozenset({"control4_up_next"})
+
     def __init__(self, runtime: Control4Runtime, item: dict) -> None:
         super().__init__(runtime, item)
         self._remove_session = None
@@ -64,6 +97,12 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
         self._mute_request_id = 0
         self._volume_confirmation_task: asyncio.Task[None] | None = None
         self._remembered_media: dict[str, Any] | None = None
+        self._tidal_queue = RoomTidalQueue()
+        # One GetQueue per stretch of TIDAL playback without a track list.
+        self._tidal_queue_requested = False
+        self._tidal_queue_task: asyncio.Task[None] | None = None
+        # Names of browsed albums and playlists, so a played one is shown by name.
+        self._tidal_browse_titles: dict[str, str] = {}
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -73,6 +112,11 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
             self._remove_session = coordinator.subscribe(self._on_session_update)
 
     async def async_will_remove_from_hass(self) -> None:
+        queue_task = self._tidal_queue_task
+        self._tidal_queue_task = None
+        if queue_task is not None:
+            queue_task.cancel()
+            await asyncio.gather(queue_task, return_exceptions=True)
         confirmation_task = self._volume_confirmation_task
         self._volume_confirmation_task = None
         if confirmation_task is not None:
@@ -91,6 +135,15 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
         self.async_write_ha_state()
 
     async def _on_event(self, event: NormalizedEvent) -> None:
+        if (
+            event.source == "websocket"
+            and event.device_id in self._tidal_source_ids()
+            and (update := tidal_queue_update(event.raw)) is not None
+            and self.device_id in update.rooms
+        ):
+            self._tidal_queue = self._tidal_queue.apply(update, datetime.now(UTC))
+            self.runtime.tidal_queues[self.device_id] = self._tidal_queue
+            self.async_write_ha_state()
         if event.device_id == self.device_id and event.authoritative:
             if self._remembered_media is not None:
                 selected_source_id = event.changes.get("selected_source_id")
@@ -103,6 +156,7 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
                         and not self._is_digital_media_source_id(
                             selected_source_id
                         )
+                        and not self._is_on_screen_source_id(selected_source_id)
                     )
                 ):
                     self._remembered_media = None
@@ -121,6 +175,36 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
                 ):
                     self._clear_pending_mute()
         await super()._on_event(event)
+        self._request_missing_tidal_queue()
+
+    def _request_missing_tidal_queue(self) -> None:
+        """Ask for the track list when this room plays TIDAL without one.
+
+        Director sends the list only when a queue loads or Navigator opens Now
+        Playing, so after a restart a playing room has none; the reply arrives
+        as an ordinary QueueChanged event.
+        """
+        source = self._display_source() if self._room_is_on() else None
+        queue = self._active_tidal_queue()
+        if source is None or queue is None or queue.current is not None:
+            self._tidal_queue_requested = False
+            return
+        if self._tidal_queue_requested or self._tidal_queue_task is not None:
+            return
+        self._tidal_queue_requested = True
+        self._tidal_queue_task = asyncio.create_task(
+            self._async_request_tidal_queue(source.device_id)
+        )
+
+    async def _async_request_tidal_queue(self, source_id: int) -> None:
+        try:
+            await self.runtime.commands.tidal_get_queue(source_id, self.device_id)
+        except Exception:
+            # Feedback only: the list also arrives with the next queue load.
+            pass
+        finally:
+            if self._tidal_queue_task is asyncio.current_task():
+                self._tidal_queue_task = None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -144,6 +228,29 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
                 "control4_media_content_id": media["content_id"],
                 "control4_media_title": media["title"],
             })
+        if (queue := self._active_tidal_queue()) is not None:
+            if queue.shuffle is not None:
+                attributes["control4_tidal_shuffle_active"] = queue.shuffle
+            if queue.current is not None:
+                attributes.update({
+                    "control4_queue_position": queue.index + 1,
+                    "control4_queue_length": len(queue.items),
+                    # The playing song's entry, for its track/artist radio.
+                    "control4_queue_entry_id": queue.current.entry_id,
+                    # TIDAL's own track ID (the same as TIDAL's apps and API use).
+                    "control4_tidal_track_id": queue.current.track_id,
+                    "control4_up_next": [
+                        {
+                            "title": item.title,
+                            "artist": item.artist,
+                            "duration": item.duration,
+                            "image": item.image_url,
+                            "entry_id": item.entry_id,
+                            "track_id": item.track_id,
+                        }
+                        for item in queue.up_next(TIDAL_UP_NEXT_COUNT)
+                    ],
+                })
         return attributes
 
     def _remember_media(
@@ -179,6 +286,10 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
                     features |= feature
         if self._grouping_ready():
             features |= MediaPlayerEntityFeature.GROUPING
+        if self.shuffle is not None:
+            features |= MediaPlayerEntityFeature.SHUFFLE_SET
+        if self.repeat is not None:
+            features |= MediaPlayerEntityFeature.REPEAT_SET
         if (
             self._playable_sources()
             or self._tidal_catalogs()
@@ -188,6 +299,8 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
                 MediaPlayerEntityFeature.BROWSE_MEDIA
                 | MediaPlayerEntityFeature.PLAY_MEDIA
             )
+        if self._tidal_browser() is not None and self._tidal_catalogs():
+            features |= MediaPlayerEntityFeature.SEARCH_MEDIA
         return features
 
     def _browser_root_id(self) -> str:
@@ -219,6 +332,122 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
     def _tidal_catalogs(self) -> tuple[RoomTidalCatalog, ...]:
         return self.runtime.tidal_catalogs.get(self.device_id, ())
 
+    def _tidal_source_ids(self) -> set[int]:
+        return {catalog.source_id for catalog in self._tidal_catalogs()}
+
+    def _active_tidal_queue(self) -> RoomTidalQueue | None:
+        """The TIDAL queue feedback, only while this room plays its TIDAL source."""
+        # Rooms playing TIDAL usually select Control4's Digital Media route;
+        # the display source resolves it to the source that is really playing.
+        source = self._display_source() if self._room_is_on() else None
+        if source is None or source.device_id not in self._tidal_source_ids():
+            return None
+        queue = self._tidal_queue
+        if queue.current is None and queue.queue_id is not None and queue.index is not None:
+            # A room joining a group hears only the index; the track list went
+            # to the room that started the queue, which reports the same ID.
+            # Borrow only the list (and the position while on the same track),
+            # so this room keeps following its own index if that room leaves.
+            shared = next(
+                (
+                    other
+                    for room_id, other in self.runtime.tidal_queues.items()
+                    if room_id != self.device_id
+                    and other.queue_id == queue.queue_id
+                    and queue.index < len(other.items)
+                ),
+                None,
+            )
+            if shared is not None:
+                same_track = queue.position is None and shared.index == queue.index
+                queue = replace(
+                    queue,
+                    items=shared.items,
+                    position=shared.position if same_track else queue.position,
+                    position_at=shared.position_at if same_track else queue.position_at,
+                )
+        return queue
+
+    @property
+    def media_duration(self) -> int | None:
+        queue = self._active_tidal_queue()
+        current = queue.current if queue is not None else None
+        return current.duration if current is not None else None
+
+    @property
+    def media_position(self) -> float | None:
+        """Estimated from the observed track start; Director reports no position."""
+        queue = self._active_tidal_queue()
+        duration = self.media_duration
+        if queue is None or queue.position is None or duration is None:
+            return None
+        return min(queue.position, float(duration))
+
+    @property
+    def media_position_updated_at(self) -> datetime | None:
+        queue = self._active_tidal_queue()
+        if queue is None or self.media_position is None:
+            return None
+        return queue.position_at
+
+    def _tidal_shuffle_ready(self) -> bool:
+        # Configured and browsed playlists both start with SelectPlaylist.
+        return any(
+            self.runtime.commands.supports_tidal_shuffle(catalog.protocol_id)
+            for catalog in self._tidal_catalogs()
+        )
+
+    @property
+    def shuffle(self) -> bool | None:
+        """The playing TIDAL queue's shuffle, else the room's choice for the next playlist."""
+        queue = self._active_tidal_queue()
+        if queue is not None and queue.shuffle is not None:
+            return queue.shuffle
+        if not self._tidal_shuffle_ready():
+            return None
+        return self.runtime.tidal_shuffle.get(self.device_id, False)
+
+    async def async_set_shuffle(self, shuffle: bool) -> None:
+        """Shuffle the playing TIDAL queue, and remember it for the next playlist."""
+        if type(shuffle) is not bool:
+            raise UnsupportedCommand("TIDAL shuffle must be true or false")
+        queue = self._active_tidal_queue()
+        source = self._display_source()
+        live = queue is not None and queue.shuffle is not None and source is not None
+        if not live and not self._tidal_shuffle_ready():
+            raise UnsupportedCommand("TIDAL shuffle is not advertised for this room")
+        if self._tidal_shuffle_ready():
+            self.runtime.tidal_shuffle[self.device_id] = shuffle
+        # ToggleShuffle flips; send it only when the playing queue must change.
+        if live and shuffle != queue.shuffle:
+            await self.runtime.commands.tidal_toggle_shuffle(source.device_id, self.device_id)
+        self.async_write_ha_state()
+
+    @property
+    def repeat(self) -> RepeatMode | None:
+        """TIDAL repeat for the room's queue, from the app's Repeat button."""
+        queue = self._active_tidal_queue()
+        if queue is None or queue.repeat is None:
+            return None
+        return RepeatMode.ALL if queue.repeat else RepeatMode.OFF
+
+    async def async_set_repeat(self, repeat: RepeatMode) -> None:
+        """Turn TIDAL repeat on or off; TIDAL offers no single-track repeat."""
+        queue = self._active_tidal_queue()
+        source = self._display_source()
+        if queue is None or queue.repeat is None or source is None:
+            raise UnsupportedCommand("TIDAL repeat is not available for this room")
+        if repeat == RepeatMode.ONE:
+            # TIDAL has no single-track repeat. HA's repeat button steps
+            # off -> all -> one -> off, so treat "one" as the next step: off
+            # while repeat is on, on while it is off.
+            repeat = RepeatMode.OFF if queue.repeat else RepeatMode.ALL
+        elif repeat not in (RepeatMode.OFF, RepeatMode.ALL):
+            raise HomeAssistantError("TIDAL repeat is only on or off")
+        # ToggleRepeat flips; send it only when the state must change.
+        if (repeat == RepeatMode.ALL) != queue.repeat:
+            await self.runtime.commands.tidal_toggle_repeat(source.device_id, self.device_id)
+
     def _tidal_root_id(self) -> str:
         return f"control4_advanced:tidal:{self.device_id}"
 
@@ -231,6 +460,255 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
         return (
             f"{self._tidal_root_id()}:playlist:"
             f"{catalog.source_id}:{playlist.playlist_id}"
+        )
+
+    def _tidal_browser(self) -> TidalBrowser | None:
+        return getattr(self.runtime, "tidal_browser", None)
+
+    def _tidal_browse_id(
+        self, catalog: RoomTidalCatalog, tab: str, depth: int,
+        item_type: str = "", item_id: str = "",
+    ) -> str:
+        return (
+            f"{self._tidal_root_id()}:browse:{catalog.source_id}:{tab}:{depth}:"
+            f"{item_type}:{quote(item_id, safe='')}"
+        )
+
+    def _tidal_item_id(self, catalog: RoomTidalCatalog, item: TidalBrowseItem) -> str:
+        return (
+            f"{self._tidal_root_id()}:item:{catalog.source_id}:"
+            f"{item.item_type}:{item.item_id}"
+        )
+
+    def _parse_tidal_browse_id(
+        self, media_id: str
+    ) -> tuple[RoomTidalCatalog, str, int, str | None, str | None] | None:
+        """Resolve a browse ID to (catalog, tab, depth, item type, item ID)."""
+        prefix = f"{self._tidal_root_id()}:browse:"
+        if not media_id.startswith(prefix):
+            return None
+        parts = media_id[len(prefix):].split(":")
+        if len(parts) != 5 or not parts[2].isdecimal() or len(parts[2]) > 2:
+            return None
+        source, tab, depth, item_type, raw_id = parts
+        catalog = next(
+            (c for c in self._tidal_catalogs() if str(c.source_id) == source), None
+        )
+        if (
+            catalog is None
+            or tab not in {tab_id for tab_id, _, _ in TIDAL_BROWSE_TABS}
+            or int(depth) > MAX_TIDAL_BROWSE_DEPTH
+        ):
+            return None
+        if not item_type and not raw_id:
+            return catalog, tab, int(depth), None, None
+        item_id = unquote(raw_id)
+        if (
+            item_type not in TIDAL_BROWSE_LINK_SCREENS
+            or valid_tidal_browse_id(item_type, item_id) != item_id
+        ):
+            return None
+        return catalog, tab, int(depth), item_type, item_id
+
+    def _tidal_search_id(
+        self, catalog: RoomTidalCatalog, search_filter: str = "", words: str = ""
+    ) -> str:
+        if not search_filter:
+            return f"{self._tidal_root_id()}:search:{catalog.source_id}"
+        return (
+            f"{self._tidal_root_id()}:search:{catalog.source_id}:{search_filter}:"
+            f"{quote(words, safe='')}"
+        )
+
+    def _parse_tidal_search_id(
+        self, media_id: str
+    ) -> tuple[RoomTidalCatalog, str | None, str | None] | None:
+        """Resolve a search ID to (catalog, filter, words); no filter is the Search folder."""
+        prefix = f"{self._tidal_root_id()}:search:"
+        if not media_id.startswith(prefix):
+            return None
+        parts = media_id[len(prefix):].split(":")
+        catalog = next(
+            (c for c in self._tidal_catalogs() if str(c.source_id) == parts[0]), None
+        )
+        if catalog is None or len(parts) not in (1, 3):
+            return None
+        if len(parts) == 1:
+            return catalog, None, None
+        words = unquote(parts[2])
+        if (
+            parts[1] not in {name for name, _ in TIDAL_SEARCH_FILTERS}
+            or valid_tidal_search(words) != words
+        ):
+            return None
+        return catalog, parts[1], words
+
+    def _tidal_search_groups(
+        self, catalog: RoomTidalCatalog, words: str
+    ) -> list[BrowseMedia]:
+        return [
+            BrowseMedia(
+                title=label,
+                media_class=MediaClass.DIRECTORY,
+                media_content_id=self._tidal_search_id(catalog, search_filter, words),
+                media_content_type=TIDAL_BROWSE_TYPE,
+                can_play=False,
+                can_expand=True,
+            )
+            for search_filter, label in TIDAL_SEARCH_FILTERS
+        ]
+
+    def _tidal_search_folder(self, catalog: RoomTidalCatalog) -> BrowseMedia:
+        words = getattr(self.runtime, "tidal_search", None)
+        return BrowseMedia(
+            title=f"Search: {words}" if words else "Search",
+            media_class=MediaClass.DIRECTORY,
+            media_content_id=self._tidal_search_id(catalog),
+            media_content_type=TIDAL_BROWSE_TYPE,
+            can_play=False,
+            can_expand=True,
+            can_search=True,
+            children=self._tidal_search_groups(catalog, words) if words else [],
+            children_media_class=MediaClass.DIRECTORY,
+        )
+
+    async def _async_browse_tidal_search(self, media_id: str) -> BrowseMedia | None:
+        """The Search folder (the last words' groups) or one group's first page."""
+        parsed = self._parse_tidal_search_id(media_id)
+        browser = self._tidal_browser()
+        if parsed is None or browser is None:
+            return None
+        catalog, search_filter, words = parsed
+        if search_filter is None:
+            return self._tidal_search_folder(catalog)
+        try:
+            items = await browser.search(catalog.source_id, self.device_id, search_filter, words)
+        except (TimeoutError, ValueError, UnsupportedCommand, DirectorRestError):
+            raise BrowseError("TIDAL did not answer this search") from None
+        label = next(label for name, label in TIDAL_SEARCH_FILTERS if name == search_filter)
+        return BrowseMedia(
+            title=f"{label}: {words}",
+            media_class=MediaClass.DIRECTORY,
+            media_content_id=media_id,
+            media_content_type=TIDAL_BROWSE_TYPE,
+            can_play=False,
+            can_expand=True,
+            # Results open like the Library tab's screens.
+            children=[
+                self._tidal_browse_child(catalog, "Library", 1, item)
+                for item in items
+                if item.can_play or item.can_expand or item.item_type == TIDAL_BROWSE_TRACK_TYPE
+            ],
+            children_media_class=MediaClass.DIRECTORY,
+        )
+
+    async def async_search_media(self, query: SearchMediaQuery) -> SearchMedia:
+        """Remember the words for the Search folder and return their result groups."""
+        words = valid_tidal_search(query.search_query)
+        catalogs = self._tidal_catalogs()
+        if words is None or self._tidal_browser() is None or not catalogs:
+            raise BrowseError("TIDAL search needs 1 to 60 characters")
+        media_id = query.media_content_id or ""
+        searched = self._parse_tidal_search_id(media_id)
+        catalog = (
+            self._catalog_for_media_id(media_id)
+            or (searched[0] if searched is not None else None)
+            or catalogs[0]
+        )
+        self.runtime.tidal_search = words
+        return SearchMedia(result=self._tidal_search_groups(catalog, words))
+
+    def _parse_tidal_item_id(
+        self, media_id: str
+    ) -> tuple[RoomTidalCatalog, str, str] | None:
+        """Resolve a playable browsed item to (catalog, item type, item ID)."""
+        prefix = f"{self._tidal_root_id()}:item:"
+        if not media_id.startswith(prefix):
+            return None
+        parts = media_id[len(prefix):].split(":")
+        if len(parts) != 3:
+            return None
+        source, item_type, item_id = parts
+        catalog = next(
+            (c for c in self._tidal_catalogs() if str(c.source_id) == source), None
+        )
+        if (
+            catalog is None
+            or item_type not in ("playlist", "album")
+            or valid_tidal_browse_id(item_type, item_id) != item_id
+        ):
+            return None
+        return catalog, item_type, item_id
+
+    def _tidal_browse_child(
+        self, catalog: RoomTidalCatalog, tab: str, depth: int, item: TidalBrowseItem
+    ) -> BrowseMedia:
+        if item.item_type == TIDAL_BROWSE_TRACK_TYPE:
+            return BrowseMedia(
+                title=f"{item.title} · {item.subtitle}" if item.subtitle else item.title,
+                media_class=MediaClass.TRACK,
+                media_content_id=self._tidal_item_id(catalog, item),
+                media_content_type=MediaType.TRACK,
+                can_play=False,
+                can_expand=False,
+                thumbnail=item.image_url,
+            )
+        if item.can_play:
+            album = item.item_type == "album"
+            media_id = self._tidal_item_id(catalog, item)
+            if media_id not in self._tidal_browse_titles:
+                while len(self._tidal_browse_titles) >= MAX_TIDAL_BROWSE_TITLES:
+                    del self._tidal_browse_titles[next(iter(self._tidal_browse_titles))]
+                self._tidal_browse_titles[media_id] = item.title
+            return BrowseMedia(
+                title=f"{item.title} · {item.subtitle}" if album and item.subtitle else item.title,
+                media_class=MediaClass.ALBUM if album else MediaClass.PLAYLIST,
+                media_content_id=media_id,
+                media_content_type=MediaType.ALBUM if album else MediaType.PLAYLIST,
+                can_play=True,
+                can_expand=False,
+                thumbnail=item.image_url,
+            )
+        return BrowseMedia(
+            title=item.title,
+            media_class=MediaClass.DIRECTORY,
+            media_content_id=self._tidal_browse_id(
+                catalog, tab, depth + 1, item.item_type, item.item_id
+            ),
+            media_content_type=TIDAL_BROWSE_TYPE,
+            can_play=False,
+            can_expand=depth < MAX_TIDAL_BROWSE_DEPTH,
+            thumbnail=item.image_url,
+        )
+
+    async def _async_browse_tidal(self, media_id: str) -> BrowseMedia | None:
+        """Open one TIDAL tab or link through the media service's Browse screens."""
+        parsed = self._parse_tidal_browse_id(media_id)
+        browser = self._tidal_browser()
+        if parsed is None or browser is None:
+            return None
+        catalog, tab, depth, item_type, item_id = parsed
+        try:
+            items = await browser.browse(
+                catalog.source_id, self.device_id, tab=tab, depth=depth,
+                item_type=item_type, item_id=item_id,
+            )
+        except (TimeoutError, ValueError, UnsupportedCommand, DirectorRestError):
+            raise BrowseError("TIDAL did not answer for this screen") from None
+        title = next(label for tab_id, _, label in TIDAL_BROWSE_TABS if tab_id == tab)
+        return BrowseMedia(
+            title=title,
+            media_class=MediaClass.DIRECTORY,
+            media_content_id=media_id,
+            media_content_type=TIDAL_BROWSE_TYPE,
+            can_play=False,
+            can_expand=True,
+            children=[
+                self._tidal_browse_child(catalog, tab, depth, item)
+                for item in items
+                if item.can_play or item.can_expand or item.item_type == TIDAL_BROWSE_TRACK_TYPE
+            ],
+            children_media_class=MediaClass.DIRECTORY,
         )
 
     def _catalog_for_media_id(self, media_id: str) -> RoomTidalCatalog | None:
@@ -321,8 +799,9 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
     ) -> BrowseMedia:
         """Show validated room sources and configured media favorites."""
         sources = self._playable_sources()
+        browsing = self._tidal_browser() is not None
         catalogs = tuple(
-            catalog for catalog in self._tidal_catalogs() if catalog.playlists
+            catalog for catalog in self._tidal_catalogs() if catalog.playlists or browsing
         )
         tunein_catalogs = self._tunein_catalogs()
         if not sources and not catalogs and not tunein_catalogs:
@@ -379,6 +858,11 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
                 children=children,
                 children_media_class=MediaClass.DIRECTORY,
             )
+
+        if (tidal_screen := await self._async_browse_tidal(media_content_id)) is not None:
+            return tidal_screen
+        if (search := await self._async_browse_tidal_search(media_content_id)) is not None:
+            return search
 
         source_group = self._source_group_for_media_id(media_content_id)
         if source_group is not None:
@@ -488,7 +972,19 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
             media_content_type=TIDAL_ACCOUNT_TYPE,
             can_play=False,
             can_expand=True,
+            # HA's media browser shows a search box only on folders marked searchable.
+            can_search=browsing,
             children=[
+                BrowseMedia(
+                    title=label,
+                    media_class=MediaClass.DIRECTORY,
+                    media_content_id=self._tidal_browse_id(catalog, tab_id, 0),
+                    media_content_type=TIDAL_BROWSE_TYPE,
+                    can_play=False,
+                    can_expand=True,
+                )
+                for tab_id, _, label in (TIDAL_BROWSE_TABS if browsing else ())
+            ] + ([self._tidal_search_folder(catalog)] if browsing else []) + [
                 BrowseMedia(
                     title=playlist.name,
                     media_class=MediaClass.PLAYLIST,
@@ -522,6 +1018,38 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
         """Select an allowlisted source or start a configured TIDAL playlist."""
         if not isinstance(media_id, str):
             raise UnsupportedCommand("Control4 media ID must be text")
+        if media_type == TIDAL_QUEUE_ITEM_TYPE:
+            await self._async_play_tidal_queue_item(media_id)
+            return
+        if media_type in TIDAL_QUEUE_ACTION_TYPES:
+            await self._async_play_tidal_queue_item(
+                media_id, TIDAL_QUEUE_ACTION_TYPES[media_type]
+            )
+            return
+        if (browsed := self._parse_tidal_item_id(media_id)) is not None:
+            catalog, item_type, item_id = browsed
+            if str(media_type) != item_type:
+                raise UnsupportedCommand("TIDAL media type does not match the item")
+            await self.runtime.commands.tidal_play_browsed(
+                catalog.protocol_id,
+                self.device_id,
+                item_type,
+                item_id,
+                shuffle=self.runtime.tidal_shuffle.get(self.device_id, False),
+            )
+            await self._confirm_media_source(catalog.source_id)
+            self._remember_media(
+                media_type,
+                media_id,
+                self._tidal_browse_titles.get(media_id, catalog.source_name),
+                catalog.source_id,
+            )
+            return
+        if media_type == MediaType.TRACK and media_id.startswith(f"{self._tidal_root_id()}:item:"):
+            # Browsed songs are listed for reference; Control4 never started one on its own.
+            raise HomeAssistantError(
+                "TIDAL songs can't be started on their own. Play the album or playlist instead."
+            )
         if media_type == SOURCE_TYPE:
             source = self._source_for_media_id(media_id)
             if source is None:
@@ -551,11 +1079,49 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
             raise UnsupportedCommand("TIDAL playlist is not configured for this room")
         catalog, playlist = resolved
         await self.runtime.commands.tidal_playlist(
-            catalog.protocol_id, self.device_id, playlist
+            catalog.protocol_id,
+            self.device_id,
+            playlist,
+            shuffle=self.runtime.tidal_shuffle.get(self.device_id, False),
         )
         await self._confirm_media_source(catalog.source_id)
         self._remember_media(
             media_type, media_id, playlist.name, catalog.source_id
+        )
+
+    async def _async_play_tidal_queue_item(
+        self, media_id: str, action: str | None = None
+    ) -> None:
+        """Jump to, or run another action on, one entry of this room's TIDAL queue."""
+        queue = self._active_tidal_queue()
+        source = self._display_source()
+        entry_id = (
+            int(media_id)
+            if media_id.isdecimal() and len(media_id) <= 10
+            else None
+        )
+        item = (
+            next((item for item in queue.items if item.entry_id == entry_id), None)
+            if queue is not None and entry_id is not None
+            else None
+        )
+        if item is None or source is None:
+            raise UnsupportedCommand("track is not in this room's TIDAL queue")
+        if action is None:
+            await self.runtime.commands.tidal_queue_select(
+                source.device_id, self.device_id, entry_id
+            )
+            return
+        if None in (item.track_id, item.artist_id, item.album_id):
+            raise UnsupportedCommand("TIDAL did not report this track's IDs")
+        await self.runtime.commands.tidal_queue_item_action(
+            source.device_id,
+            self.device_id,
+            action,
+            entry_id,
+            item.track_id,
+            item.artist_id,
+            item.album_id,
         )
 
     def _grouping_ready(self) -> bool:
@@ -848,10 +1414,25 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
             None,
         )
 
+    def _is_on_screen_source_id(self, source_device_id: int) -> bool:
+        """Identify the controller's own on-screen output, not a playable source."""
+        item = self.runtime.transport.inventory.items.get(source_device_id)
+        return isinstance(item, dict) and item.get("proxy") == "controller"
+
     def _display_source(self) -> RoomSource | None:
-        """Resolve the source behind Control4's internal Digital Media route."""
+        """Resolve the source behind Digital Media or the on-screen Navigator.
+
+        Showing Control4's Now Playing screen on a room TV selects the
+        controller's own video output while the audio source keeps playing.
+        """
         selected = self._selected_source()
-        if selected is None or not self._is_digital_media_source(selected):
+        if selected is None:
+            selected_id = self.state_data.get("selected_source_id")
+            if type(selected_id) is not int or not self._is_on_screen_source_id(
+                selected_id
+            ):
+                return None
+        elif not self._is_digital_media_source(selected):
             return selected
         playing_id = self.state_data.get("playing_audio_source_id")
         if type(playing_id) is not int or playing_id <= 0:
@@ -984,11 +1565,12 @@ class Control4RoomMediaPlayer(Control4Entity, MediaPlayerEntity):
         if powered is not True:
             return None
         selected = self.state_data.get("selected_source_id")
-        return (
-            MediaPlayerState.PLAYING
-            if type(selected) is int and selected > 0
-            else MediaPlayerState.IDLE
-        )
+        if type(selected) is not int or selected <= 0:
+            return MediaPlayerState.IDLE
+        queue = self._active_tidal_queue()
+        if queue is not None and queue.playing is False:
+            return MediaPlayerState.PAUSED
+        return MediaPlayerState.PLAYING
 
     @property
     def volume_level(self) -> float | None:

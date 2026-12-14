@@ -98,6 +98,9 @@ class FakeTransport:
         self.rest = rest
         self.inventory = SimpleNamespace(items={item["id"]: item for item in rest.items})
         self.tracked_ids = set(tracked_ids)
+        self.tracked_later = []
+        self.subscribers = []
+        self.events = SimpleNamespace(subscribe=self.subscribers.append)
         self.started = False
         self.stopped = False
         self.instances.append(self)
@@ -107,6 +110,9 @@ class FakeTransport:
 
     async def stop(self):
         self.stopped = True
+
+    async def track_device(self, device_id, *, sync=True):
+        self.tracked_later.append((device_id, sync))
 
 
 class FakeCommands:
@@ -276,6 +282,11 @@ class MediaPlayerSetupTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("scene", forwarded)
             self.assertNotIn("number", forwarded)
             self.assertEqual(FakeTransport.instances[0].tracked_ids, tracked_ids)
+            self.assertEqual(FakeTransport.instances[0].tracked_later, [(94, False)])
+            # TIDAL browse replies come back on the same event stream (2026-12-10).
+            browser = entry.runtime_data.tidal_browser
+            self.assertIsNotNone(browser)
+            self.assertEqual(FakeTransport.instances[0].subscribers, [browser.on_event])
             self.assertEqual(
                 entry.runtime_data.commands.metadata_ids,
                 [sorted(tracked_ids), [22, 23], [93], [91]],

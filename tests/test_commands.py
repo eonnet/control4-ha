@@ -30,6 +30,24 @@ class FakeRest:
                     {"name": "Shuffle", "type": "LIST", "items": ["Off", "On"]},
                 ],
             }]
+        if device_id == 97:
+            return [{
+                "command": name, "deviceId": 97, "params": [
+                    {"name": item, "type": f"CUSTOM_SELECT:{name}Name", "search": ""},
+                    {"name": "Room", "type": "DEVICE_SELECTOR",
+                     "items": ["roomdevice.c4i"], "multiselect": True},
+                    {"name": "Shuffle", "type": "LIST", "items": ["Off", "On"]},
+                ],
+            } for name, item in (("SelectPlaylist", "Playlist"), ("SelectAlbum", "Album"))]
+        if device_id == 95:
+            return [{
+                "command": "SelectPlaylist", "deviceId": 95, "params": [
+                    {"name": "Playlist", "type": "CUSTOM_SELECT:SelectPlaylistName", "search": ""},
+                    {"name": "Room", "type": "DEVICE_SELECTOR",
+                     "items": ["roomdevice.c4i"], "multiselect": True},
+                    {"name": "Shuffle", "type": "LIST", "items": ["Off"]},
+                ],
+            }]
         if device_id == 22:
             return [
                 {"command": "ROOM_OFF", "deviceId": 22, "params": []},
@@ -153,7 +171,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.rest = FakeRest()
         self.commands = DeviceCommandClient(self.rest)
         await self.commands.refresh([
-            22, 91, 93, 2726, 2646, 2811, 579, 431, 404, 3403,
+            22, 91, 93, 95, 97, 2726, 2646, 2811, 579, 431, 404, 3403,
         ])
 
     async def test_room_volume_and_mute_use_advertised_commands(self) -> None:
@@ -345,6 +363,200 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 ),
             )
         self.assertFalse(self.rest.sent)
+
+    async def test_tidal_queue_select_sends_the_navigator_action(self) -> None:
+        await self.commands.tidal_queue_select(216, 10, 445)
+        await self.commands.tidal_queue_select(216, 10, 446)
+        self.assertEqual(self.rest.sent, [
+            ("/api/v1/items/216/commands", {
+                "async": True,
+                "command": "QueueSelect",
+                "tParams": {
+                    "ROOMID": 10,
+                    "NAVID": "control4_advanced",
+                    "SEQ": seq,
+                    "LOCALE": "en-US",
+                    "ARGS": f'<args><arg name="idInQ">{entry}</arg></args>',
+                },
+            })
+            for seq, entry in ((1, 445), (2, 446))
+        ])
+
+        self.rest.sent.clear()
+        for args in ((216, 10, 0), (216, 10, "445"), (216, 0, 445), (True, 10, 445),
+                     (216, 10, 2147483648)):
+            with self.assertRaises(UnsupportedCommand):
+                await self.commands.tidal_queue_select(*args)
+        self.assertFalse(self.rest.sent)
+
+    async def test_tidal_toggle_repeat_sends_the_dashboard_command(self) -> None:
+        await self.commands.tidal_toggle_repeat(216, 10)
+        self.assertEqual(self.rest.sent, [("/api/v1/items/216/commands", {
+            "async": True,
+            "command": "ToggleRepeat",
+            "tParams": {"ROOMID": 10, "NAVID": "control4_advanced", "SEQ": 1,
+                        "LOCALE": "en-US", "ARGS": "<args></args>"},
+        })])
+        self.rest.sent.clear()
+        for args in ((216, 0), (0, 10), (True, 10)):
+            with self.assertRaises(UnsupportedCommand):
+                await self.commands.tidal_toggle_repeat(*args)
+        self.assertFalse(self.rest.sent)
+
+    async def test_tidal_toggle_shuffle_sends_the_dashboard_command(self) -> None:
+        await self.commands.tidal_toggle_shuffle(216, 10)
+        self.assertEqual(self.rest.sent[0][1]["command"], "ToggleShuffle")
+        self.assertEqual(self.rest.sent[0][1]["tParams"]["ARGS"], "<args></args>")
+        self.rest.sent.clear()
+        for args in ((216, 0), (0, 10)):
+            with self.assertRaises(UnsupportedCommand):
+                await self.commands.tidal_toggle_shuffle(*args)
+        self.assertFalse(self.rest.sent)
+
+    async def test_tidal_browse_sends_the_navigator_screen_request(self) -> None:
+        sequence = self.commands.next_tidal_sequence()
+        await self.commands.tidal_browse(216, 10, sequence, (
+            ("id", "users/12345678/playlists"), ("itemType", "link"),
+            ("screenId", "ListScreen"), ("tabId", "Library"), ("screenDepth", "1"),
+        ))
+        self.assertEqual(self.rest.sent, [("/api/v1/items/216/commands", {
+            "async": True,
+            "command": "Browse",
+            "tParams": {
+                "ROOMID": 10, "NAVID": "control4_advanced", "SEQ": 1, "LOCALE": "en-US",
+                "ARGS": '<args><arg name="id">users/12345678/playlists</arg>'
+                        '<arg name="itemType">link</arg><arg name="screenId">ListScreen</arg>'
+                        '<arg name="tabId">Library</arg><arg name="screenDepth">1</arg></args>',
+            },
+        })])
+        self.rest.sent.clear()
+        for args in ((("search", "x" * 61),), (("search", "a\nb"),), (("search", " Todd"),),
+                     (("filter", "videos"),), (("id", "<x>"),), (("id", 5),), (("tabId", ""),)):
+            with self.assertRaises(UnsupportedCommand):
+                await self.commands.tidal_browse(216, 10, 2, args)
+        with self.assertRaises(UnsupportedCommand):
+            await self.commands.tidal_browse(216, 10, 0, (("tabId", "Library"),))
+        self.assertFalse(self.rest.sent)
+        # Queue actions share the sequence, so replies never collide.
+        await self.commands.tidal_get_queue(216, 10)
+        self.assertEqual(self.rest.sent[0][1]["tParams"]["SEQ"], 2)
+
+    async def test_tidal_search_sends_the_apps_three_args_escaped(self) -> None:
+        await self.commands.tidal_browse(216, 10, 7, (
+            ("id", "search/tracks"), ("filter", "tracks"), ("search", "Simon & Garfunkel <live>"),
+        ))
+        self.assertEqual(self.rest.sent[0][1]["tParams"]["ARGS"],
+                         '<args><arg name="id">search/tracks</arg><arg name="filter">tracks</arg>'
+                         '<arg name="search">Simon &amp; Garfunkel &lt;live&gt;</arg></args>')
+
+    async def test_browsed_playlists_and_albums_use_the_programming_commands(self) -> None:
+        self.assertTrue(self.commands.supports_tidal_album(97))
+        self.assertFalse(self.commands.supports_tidal_album(93))
+        await self.commands.tidal_play_browsed(97, 10, "album", "3241699")
+        await self.commands.tidal_play_browsed(
+            97, 10, "playlist", "21234567-89ab-cdef-0123-456789abcdef", shuffle=True
+        )
+        self.assertEqual(self.rest.sent, [
+            ("/api/v1/items/97/commands", {"command": "SelectAlbum", "params": {
+                "Album": "3241699", "Room": "10", "Shuffle": "Off"}}),
+            ("/api/v1/items/97/commands", {"command": "SelectPlaylist", "params": {
+                "Playlist": "21234567-89ab-cdef-0123-456789abcdef", "Room": "10",
+                "Shuffle": "On"}}),
+        ])
+        self.rest.sent.clear()
+        for args in ((93, 10, "album", "3241699"), (97, 10, "track", "4076351"),
+                     (97, 10, "album", "x1"), (97, 10, "playlist", "not-a-uuid"),
+                     (97, 0, "album", "3241699")):
+            with self.assertRaises(UnsupportedCommand):
+                await self.commands.tidal_play_browsed(*args)
+        with self.assertRaises(UnsupportedCommand):
+            await self.commands.tidal_play_browsed(97, 10, "album", "3241699", shuffle="yes")
+        self.assertFalse(self.rest.sent)
+
+    async def test_browsed_play_falls_back_to_unshuffled_without_on(self) -> None:
+        await self.commands.tidal_play_browsed(
+            95, 10, "playlist", "21234567-89ab-cdef-0123-456789abcdef", shuffle=True
+        )
+        self.assertEqual(self.rest.sent[0][1]["params"]["Shuffle"], "Off")
+
+    async def test_tidal_get_queue_asks_for_the_room_queue(self) -> None:
+        await self.commands.tidal_get_queue(216, 10)
+        self.assertEqual(self.rest.sent, [("/api/v1/items/216/commands", {
+            "async": True,
+            "command": "GetQueue",
+            "tParams": {"ROOMID": 10, "NAVID": "control4_advanced", "SEQ": 1,
+                        "LOCALE": "en-US", "ARGS": "<args></args>"},
+        })])
+        self.rest.sent.clear()
+        for args in ((216, 0), (0, 10), ("216", 10)):
+            with self.assertRaises(UnsupportedCommand):
+                await self.commands.tidal_get_queue(*args)
+        self.assertFalse(self.rest.sent)
+
+    async def test_tidal_queue_item_actions_send_the_item_ids(self) -> None:
+        for action in ("RemoveFromQueue", "TrackRadio", "ArtistRadio"):
+            await self.commands.tidal_queue_item_action(216, 10, action, 575, 329604, 6890, 329592)
+        self.assertEqual(self.rest.sent, [
+            ("/api/v1/items/216/commands", {
+                "async": True,
+                "command": action,
+                "tParams": {
+                    "ROOMID": 10,
+                    "NAVID": "control4_advanced",
+                    "SEQ": seq,
+                    "LOCALE": "en-US",
+                    "ARGS": '<args><arg name="idInQ">575</arg><arg name="id">329604</arg>'
+                            '<arg name="artistId">6890</arg><arg name="albumId">329592</arg></args>',
+                },
+            })
+            for seq, action in enumerate(("RemoveFromQueue", "TrackRadio", "ArtistRadio"), 1)
+        ])
+
+        self.rest.sent.clear()
+        for args in ((216, 10, "QueueSelect", 575, 1, 2, 3), (216, 10, "AddToLibrary", 575, 1, 2, 3),
+                     (216, 10, "TrackRadio", 575, 0, 2, 3), (216, 10, "TrackRadio", 575, 1, "2", 3),
+                     (216, 10, "ArtistRadio", 575, 1, 2, None), (216, 0, "TrackRadio", 575, 1, 2, 3)):
+            with self.assertRaises(UnsupportedCommand):
+                await self.commands.tidal_queue_item_action(*args)
+        self.assertFalse(self.rest.sent)
+
+    async def test_tidal_playlist_can_start_shuffled_when_on_is_advertised(self) -> None:
+        playlist = TidalPlaylist(
+            "TIDAL", "Evening Mix", "01234567-89ab-cdef-0123-456789abcdef"
+        )
+        self.assertTrue(self.commands.supports_tidal_shuffle(93))
+        self.commands.register_tidal_playlists(93, 22, (playlist,))
+        await self.commands.tidal_playlist(93, 22, playlist, shuffle=True)
+        self.assertEqual(self.rest.sent, [
+            ("/api/v1/items/93/commands", {
+                "command": "SelectPlaylist",
+                "params": {
+                    "Playlist": "01234567-89ab-cdef-0123-456789abcdef",
+                    "Room": "22",
+                    "Shuffle": "On",
+                },
+            }),
+        ])
+
+        self.rest.sent.clear()
+        for invalid in ("On", 1, None):
+            with self.assertRaises(UnsupportedCommand):
+                await self.commands.tidal_playlist(93, 22, playlist, shuffle=invalid)
+        self.assertFalse(self.rest.sent)
+
+    async def test_tidal_shuffle_requires_advertised_on(self) -> None:
+        playlist = TidalPlaylist(
+            "TIDAL", "Evening Mix", "01234567-89ab-cdef-0123-456789abcdef"
+        )
+        self.assertTrue(self.commands.supports_tidal_playlist(95))
+        self.assertFalse(self.commands.supports_tidal_shuffle(95))
+        self.assertFalse(self.commands.supports_tidal_shuffle(91))
+        self.commands.register_tidal_playlists(95, 22, (playlist,))
+        with self.assertRaises(UnsupportedCommand):
+            await self.commands.tidal_playlist(95, 22, playlist, shuffle=True)
+        self.assertFalse(self.rest.sent)
+        await self.commands.tidal_playlist(95, 22, playlist)
+        self.assertEqual(self.rest.sent[0][1]["params"]["Shuffle"], "Off")
 
     async def test_tunein_favorite_is_allowlisted_for_room(self) -> None:
         favorite = TuneInFavorite(

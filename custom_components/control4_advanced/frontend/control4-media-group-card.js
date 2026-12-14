@@ -381,7 +381,13 @@ const expandControl4MediaFolder = async (
         thumbnail: child.thumbnail || thumbnail,
       });
     }
-    if (child.can_expand && depth < 2) {
+    // TIDAL tabs and search are live Navigator screens; browse them in the
+    // media browser, not on every card load.
+    if (
+      child.can_expand &&
+      depth < 2 &&
+      child.media_content_type !== "control4_tidal_browse"
+    ) {
       items.push(
         ...(await expandControl4MediaFolder(
           hass,

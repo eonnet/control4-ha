@@ -91,8 +91,8 @@ class FakeCommands:
     async def hold_mode(self, device_id, option):
         self.sent.append(("hold", device_id, option))
 
-    async def tidal_playlist(self, protocol_id, room_id, playlist):
-        self.sent.append(("tidal", protocol_id, room_id, playlist.playlist_id))
+    async def tidal_playlist(self, protocol_id, room_id, playlist, shuffle=False):
+        self.sent.append(("tidal", protocol_id, room_id, playlist.playlist_id, shuffle))
 
     async def room_source(self, room_id, source):
         self.sent.append(("source", room_id, source.device_id))
@@ -186,7 +186,7 @@ class ClimateHoldUITests(unittest.IsolatedAsyncioTestCase):
         )
         self.runtime = SimpleNamespace(
             transport=transport, commands=self.commands, tidal_catalogs={},
-            tunein_catalogs={},
+            tunein_catalogs={}, tidal_shuffle={},
         )
         self.entry = SimpleNamespace(runtime_data=self.runtime)
 
@@ -362,7 +362,13 @@ class ClimateHoldUITests(unittest.IsolatedAsyncioTestCase):
         await tidal.async_select_option("Morning Mix")
         self.assertEqual(self.commands.sent, [
             ("source", 22, 1366),
-            ("tidal", 1365, 22, "11234567-89ab-cdef-0123-456789abcdef"),
+            ("tidal", 1365, 22, "11234567-89ab-cdef-0123-456789abcdef", False),
+        ])
+        self.commands.sent.clear()
+        self.runtime.tidal_shuffle[22] = True
+        await tidal.async_select_option("Morning Mix")
+        self.assertEqual(self.commands.sent, [
+            ("tidal", 1365, 22, "11234567-89ab-cdef-0123-456789abcdef", True),
         ])
         with self.assertRaises(self.error):
             await account.async_select_option("Unknown")

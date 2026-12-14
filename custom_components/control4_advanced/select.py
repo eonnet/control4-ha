@@ -273,5 +273,8 @@ class Control4TidalPlaylistSelect(Control4Entity, SelectEntity):
         if playlist is None:
             raise HomeAssistantError("Playlist is not configured for the selected TIDAL account")
         await self.runtime.commands.tidal_playlist(
-            catalog.protocol_id, self.device_id, playlist
+            catalog.protocol_id,
+            self.device_id,
+            playlist,
+            shuffle=self.runtime.tidal_shuffle.get(self.device_id, False),
         )

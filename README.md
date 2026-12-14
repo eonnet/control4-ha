@@ -126,6 +126,7 @@ Available features can include:
 
 - Browse and start Control4 **Watch** and **Listen** sources.
 - Browse and play configured TIDAL playlists and TuneIn favorites.
+- Browse and search TIDAL, and follow or act on the TIDAL queue (see below).
 - Current title, artist, album, source, and artwork.
 - Previous, Play, Pause, Stop, and Next.
 - Room power-off.
@@ -162,6 +163,74 @@ TuneIn source name | Favorite name | Station/id
 ```
 
 Items appear only in rooms where the matching source is available.
+
+## TIDAL in each room
+
+These features use the TIDAL driver's own Navigator commands and the queue
+events it broadcasts to every room. They were worked out on an EA-3 controller
+(December 2026); other driver versions may differ.
+
+### Shuffle and repeat
+
+- **Shuffle**: while a room plays TIDAL, the media player's shuffle control
+  shows and changes the playing queue's shuffle, like the Control4 app's
+  Shuffle button (`control4_tidal_shuffle_active` shows it too). When the
+  driver advertises shuffle for its play commands, the choice also applies to
+  the next TIDAL playlist or album started from Home Assistant in that room; it
+  resets to off when the integration reloads.
+- **Repeat**: the media player's repeat control turns TIDAL repeat on or off
+  (`all` or `off`). TIDAL has no single-track repeat, so `one` switches to the
+  other state; HA's repeat button keeps toggling. It follows the Control4 app's
+  Repeat button, so a change made in either place shows in both.
+
+### Playback feedback and the queue
+
+While a room plays TIDAL, the media player shows:
+
+- **Paused** state, from the driver's Play/Pause button.
+- **Track length and an estimated position.** Control4 reports no elapsed
+  time, so the position starts when a track change is observed and may drift
+  after a pause. It is unknown until the first track change after a restart.
+- Attributes `control4_queue_position`, `control4_queue_length`,
+  `control4_queue_entry_id` (the playing track's queue entry),
+  `control4_tidal_track_id` (the playing track's TIDAL track ID, the same ID
+  TIDAL's apps and API use) and `control4_up_next`: up to 50 upcoming tracks,
+  each with `title`, `artist`, `duration`, `image`, `entry_id` and `track_id`.
+  `control4_up_next` is not recorded.
+
+The track list arrives when a queue loads or the Control4 app shows it. If a
+room is already playing TIDAL when Home Assistant starts, the integration asks
+the driver for the list once.
+
+### Queue actions
+
+`media_player.play_media` with a queue entry ID (`entry_id` or
+`control4_queue_entry_id`) as `media_content_id`:
+
+media_content_type | Action
+--- | ---
+`control4_tidal_queue_item` | Jump to that track
+`control4_tidal_queue_remove` | Remove it from the queue
+`control4_tidal_track_radio` | Replace the queue with its track radio
+`control4_tidal_artist_radio` | Replace the queue with its artist radio
+
+### Browse and search
+
+In the media browser, the TIDAL folder for a room lists the Control4 app's
+tabs (Library, TIDAL Masters, What's New, Rising, Discovery, Playlists,
+Genres), a Search folder and the configured playlists. Albums and playlists
+play in that room; artists, genres and links open further lists. Tracks are
+listed for reference but cannot be started on their own.
+
+The media browser's search box (and `media_player.search_media`) searches
+TIDAL and returns Artists, Albums, Playlists and Songs folders.
+
+### Known limits
+
+- Single tracks from browse or search can't be started: the driver ignored the
+  commands tried for this.
+- Add to library and Save as playlist from the Control4 app are not available;
+  the driver's command names for them aren't visible to the integration.
 
 ## Multi-room groups
 

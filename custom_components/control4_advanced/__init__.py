@@ -43,8 +43,11 @@ from .transport import (
     room_tunein_catalogs,
 )
 from .transport.auth import AuthenticationError, AuthenticationTransportError
+from .transport.commands import TIDAL_QUEUE_NAVIGATOR_ID
 from .transport.rest import DirectorRestError
 from .transport.sources import RoomSource
+from .transport.tidal_browse import TidalBrowser
+from .transport.tidal_queue import RoomTidalQueue
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -65,6 +68,11 @@ class Control4Runtime:
     tunein_catalogs: dict[int, tuple[RoomTuneInCatalog, ...]] = field(default_factory=dict)
     media_session_coordinator: MediaSessionCoordinator | None = None
     media_entity_ids: dict[int, str] = field(default_factory=dict)
+    tidal_shuffle: dict[int, bool] = field(default_factory=dict)
+    tidal_queues: dict[int, RoomTidalQueue] = field(default_factory=dict)
+    tidal_browser: TidalBrowser | None = None
+    # Last TIDAL search words, shown in every room's Search folder.
+    tidal_search: str | None = None
 
 
 async def _async_register_frontend(hass: HomeAssistant) -> None:
@@ -196,6 +204,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         tidal_catalogs = room_tidal_catalogs(
             media_sources, transport.inventory.items, configured_playlists
         )
+        refreshed_ids: set[int] = set()
         if configured_playlists:
             protocol_ids = {
                 catalog.protocol_id
@@ -204,6 +213,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if catalog.playlists
             }
             if protocol_ids:
+                refreshed_ids = protocol_ids
                 try:
                     await commands.refresh(protocol_ids)
                 except DirectorRestError:
@@ -230,6 +240,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 commands.register_tidal_playlists(
                                     catalog.protocol_id, room_id, catalog.playlists
                                 )
+        tidal_browser: TidalBrowser | None = None
+        if tidal_catalogs:
+            # Browsed playlists and albums use the same programming commands,
+            # also on accounts without configured playlists.
+            browse_ids = {
+                catalog.protocol_id
+                for catalogs in tidal_catalogs.values()
+                for catalog in catalogs
+            } - refreshed_ids
+            if browse_ids:
+                try:
+                    await commands.refresh(browse_ids)
+                except DirectorRestError:
+                    pass
+            tidal_browser = TidalBrowser(commands, TIDAL_QUEUE_NAVIGATOR_ID)
+            transport.events.subscribe(tidal_browser.on_event)
+        # TIDAL broadcasts its queue, transport buttons and shuffle state on
+        # the media service item; route them to the room media players.
+        for source_id in sorted({
+            catalog.source_id
+            for catalogs in tidal_catalogs.values()
+            for catalog in catalogs
+        }):
+            await transport.track_device(source_id, sync=False)
         tunein_catalogs: dict[int, tuple[RoomTuneInCatalog, ...]] = {}
         raw_favorites = entry.options.get(CONF_TUNEIN_FAVORITES, "")
         if raw_favorites:
@@ -279,6 +313,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             tidal_catalogs=tidal_catalogs,
             tunein_catalogs=tunein_catalogs,
             media_session_coordinator=media_session_coordinator,
+            tidal_browser=tidal_browser,
         )
         try:
             migrate_tidal_playlist_registry_entries(
