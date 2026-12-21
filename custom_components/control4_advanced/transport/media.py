@@ -83,7 +83,7 @@ class RoomVolumeCoordinator:
             await asyncio.sleep(interval)
             if self.transport.connected:
                 try:
-                    await self.transport.sync_room_source(self.room_id)
+                    await self.transport.sync_room_source(self.room_id, fresh=False)
                 except Exception as exc:
                     _LOGGER.warning("Room source fallback failed: %s", type(exc).__name__)
 
@@ -104,7 +104,7 @@ class RoomVolumeCoordinator:
             if not self.transport.connected or not self._needs_volume_fallback():
                 continue
             try:
-                await self.transport.sync_device(self.room_id)
+                await self.transport.sync_device(self.room_id, fresh=False)
             except Exception as exc:
                 _LOGGER.warning("Room volume fallback failed: %s", type(exc).__name__)
 

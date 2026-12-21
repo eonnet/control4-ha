@@ -29,6 +29,7 @@ class FakeRest:
         self.read_error: Exception | None = None
         self.read_count = 0
         self.read_ids: list[int] = []
+        self.read_times: list[float] = []
 
     async def get_items(self):
         return list(self.items)
@@ -36,6 +37,7 @@ class FakeRest:
     async def get_variables(self, device_id: int):
         self.read_count += 1
         self.read_ids.append(device_id)
+        self.read_times.append(time.perf_counter())
         self.read_started.set()
         if self.read_release is not None:
             await self.read_release.wait()
@@ -97,6 +99,12 @@ class FakeWebsocket:
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        pace = patch(
+            "custom_components.control4_advanced.transport.client._REST_STATE_READ_INTERVAL",
+            0.0,
+        )
+        pace.start()
+        self.addCleanup(pace.stop)
         FakeWebsocket.instances.clear()
         FakeWebsocket.delay_subscription = False
         FakeWebsocket.silent_disconnect = False
@@ -170,6 +178,86 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.rest.read_release.set()
         await sync
         self.assertEqual(self.transport.state.snapshot(2726)["brightness_percent"], 41.0)
+
+    async def test_concurrent_reads_share_one_pending_refresh_and_one_follow_up(self) -> None:
+        await self.transport.start()
+        self.rest.read_started.clear()
+        self.rest.read_release = asyncio.Event()
+        first_reads = self.rest.read_count
+        requests = [
+            asyncio.create_task(self.transport.sync_device(2726)) for _ in range(5)
+        ]
+        await self.rest.read_started.wait()
+        self.assertEqual(self.rest.read_count, first_reads + 1)
+        follow_up = [
+            asyncio.create_task(self.transport.sync_device(2726)) for _ in range(5)
+        ]
+        await asyncio.sleep(0)
+        self.rest.read_release.set()
+        self.assertTrue(all(await asyncio.gather(*requests, *follow_up)))
+        self.assertEqual(self.rest.read_count, first_reads + 2)
+
+    async def test_cancelling_one_waiter_does_not_cancel_a_shared_read(self) -> None:
+        await self.transport.start()
+        self.rest.read_started.clear()
+        self.rest.read_release = asyncio.Event()
+        before = self.rest.read_count
+        first = asyncio.create_task(self.transport.sync_device(2726))
+        second = asyncio.create_task(self.transport.sync_device(2726))
+        await self.rest.read_started.wait()
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.rest.read_release.set()
+        self.assertTrue(await second)
+        self.assertEqual(self.rest.read_count, before + 1)
+
+    async def test_initial_and_targeted_reads_share_the_rate_limit(self) -> None:
+        self.rest.items = [
+            {"id": device_id, "proxy": "light_v2"} for device_id in range(1, 5)
+        ]
+        self.transport = Control4Transport(
+            self.rest, range(1, 5), websocket_factory=FakeWebsocket
+        )
+        with patch(
+            "custom_components.control4_advanced.transport.client._REST_STATE_READ_INTERVAL",
+            0.05,
+        ):
+            await self.transport.start()
+            await asyncio.gather(*(
+                self.transport.sync_device(device_id) for device_id in range(1, 5)
+            ))
+        self.assertEqual(len(self.rest.read_times), 8)
+        self.assertTrue(all(
+            second - first >= 0.048
+            for first, second in zip(self.rest.read_times, self.rest.read_times[1:])
+        ))
+
+    async def test_periodic_reconciliation_spreads_reads_across_the_interval(self) -> None:
+        device_ids = range(1, 7)
+        self.rest.items = [
+            {"id": device_id, "proxy": "light_v2"} for device_id in device_ids
+        ]
+        self.transport = Control4Transport(
+            self.rest, device_ids, reconciliation_seconds=0.6,
+            websocket_factory=FakeWebsocket,
+        )
+        await self.transport.start()
+        initial_reads = self.rest.read_count
+        self.rest.variables = [{"varName": "Brightness Percent", "value": 41}]
+        await FakeWebsocket.instances[-1].push(1, {"LIGHT_LEVEL": 41})
+        self.assertEqual(self.transport.state.snapshot(1)["brightness_percent"], 41.0)
+        self.assertEqual(self.rest.read_count, initial_reads)
+        async with asyncio.timeout(2):
+            while self.rest.read_count < initial_reads + len(device_ids):
+                await asyncio.sleep(0.01)
+        periodic_times = self.rest.read_times[initial_reads:initial_reads + len(device_ids)]
+        self.assertEqual(self.rest.read_ids[initial_reads:initial_reads + len(device_ids)], list(device_ids))
+        self.assertTrue(all(
+            second - first >= 0.075
+            for first, second in zip(periodic_times, periodic_times[1:])
+        ))
+        self.assertEqual(self.transport.state.snapshot(6)["brightness_percent"], 41.0)
 
     async def test_temporary_tracking_can_skip_rest_and_be_removed(self) -> None:
         self.rest.items.append(

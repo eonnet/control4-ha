@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Iterable
-from contextlib import suppress
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import logging
 import time
 from typing import Any
@@ -20,8 +20,20 @@ from .rest import DirectorRestClient
 
 _LOGGER = logging.getLogger(__name__)
 _ZIGBEE_CLIMATE_REFRESH_SECONDS = 60.0
+_REST_STATE_READ_INTERVAL = 0.25
+_REST_STATE_READ_CONCURRENCY = 4
 EventCallback = Callable[[NormalizedEvent], Awaitable[None]]
 ConnectionCallback = Callable[[bool], None]
+
+
+@dataclass
+class _DeviceSync:
+    """A shared state read, which can be upgraded to a full room refresh."""
+
+    full: bool
+    task: asyncio.Task[bool] | None = None
+    started: bool = False
+    waiters: int = 0
 
 
 class InventoryCache:
@@ -141,6 +153,12 @@ class Control4Transport:
         self._connected = False
         self._ever_connected = False
         self._sync_lock = asyncio.Lock()
+        self._read_slots = asyncio.Semaphore(_REST_STATE_READ_CONCURRENCY)
+        self._read_rate_lock = asyncio.Lock()
+        self._next_read_at = 0.0
+        self._device_read_locks: dict[int, asyncio.Lock] = {}
+        self._device_syncs: dict[int, _DeviceSync] = {}
+        self._sync_tasks: set[asyncio.Task[bool]] = set()
 
     @property
     def connected(self) -> bool:
@@ -188,7 +206,12 @@ class Control4Transport:
         self._ready_event.clear()
         self._run_task = asyncio.create_task(self._run(), name="control4-transport")
         try:
-            await asyncio.wait_for(self._ready_event.wait(), timeout=ready_timeout)
+            # Keep the connection timeout budget available on large projects
+            # even when the initial snapshot is deliberately paced.
+            await asyncio.wait_for(
+                self._ready_event.wait(),
+                timeout=ready_timeout + len(self.tracked_ids) * _REST_STATE_READ_INTERVAL,
+            )
         except BaseException:
             await self.stop()
             raise
@@ -207,6 +230,12 @@ class Control4Transport:
                 await task
             except asyncio.CancelledError:
                 pass
+        reads = tuple(self._sync_tasks)
+        for read in reads:
+            read.cancel()
+        await asyncio.gather(*reads, return_exceptions=True)
+        self._device_syncs.clear()
+        self._device_read_locks.clear()
         self._run_task = None
         self._websocket = None
         self._connected = False
@@ -220,40 +249,26 @@ class Control4Transport:
 
     async def _sync_devices(self, device_ids: Iterable[int]) -> None:
         async with self._sync_lock:
-            limit = asyncio.Semaphore(6)
+            remaining = iter(sorted(set(device_ids)))
 
-            async def sync_one(device_id: int) -> None:
-                if self._stop_event.is_set():
-                    return
-                async with limit:
+            async def sync_worker() -> None:
+                for device_id in remaining:
+                    if self._stop_event.is_set():
+                        return
                     if device_id in self.tracked_ids:
                         await self.sync_device(device_id)
 
-            await asyncio.gather(*(sync_one(device_id) for device_id in sorted(device_ids)))
+            async with asyncio.TaskGroup() as group:
+                for _ in range(_REST_STATE_READ_CONCURRENCY):
+                    group.create_task(sync_worker())
 
-    async def sync_device(self, device_id: int) -> bool:
+    async def sync_device(self, device_id: int, *, fresh: bool = True) -> bool:
         """Refresh a tracked item and report whether the cache accepted any fields."""
         if device_id not in self.tracked_ids:
             raise ValueError("item is not tracked")
-        baseline = self.state.revision
-        try:
-            variables = await self.rest.get_variables(device_id)
-        except Exception as exc:
-            _LOGGER.warning("REST state sync failed for %s: %s", device_id, type(exc).__name__)
-            return False
-        event = normalize_rest_variables(
-            device_id,
-            self.inventory.proxy(device_id),
-            variables,
-            zigbee_climate=is_zigbee_climate_sensor(
-                self.inventory.items.get(device_id, {})
-            ),
-        )
-        accepted = self.state.apply(event, only_if_unchanged_since=baseline)
-        await self.events.publish(replace(event, changes=accepted, authoritative=bool(accepted)))
-        return bool(accepted)
+        return await self._request_sync(device_id, full=True, fresh=fresh)
 
-    async def sync_room_source(self, room_id: int) -> None:
+    async def sync_room_source(self, room_id: int, *, fresh: bool = True) -> None:
         """Reconcile source, power, and volume binding from one room read.
 
         Volume and mute remain push-triggered while the binding is stable.
@@ -262,14 +277,81 @@ class Control4Transport:
         """
         if room_id not in self.tracked_ids or self.inventory.proxy(room_id) != "roomdevice":
             raise ValueError("room is not tracked")
-        baseline = self.state.revision
+        await self._request_sync(room_id, full=False, fresh=fresh)
+
+    async def _request_sync(self, device_id: int, *, full: bool, fresh: bool) -> bool:
+        if self._stop_event.is_set() or device_id not in self.tracked_ids:
+            return False
+        pending = self._device_syncs.get(device_id)
+        # A command or change notification arriving during a read needs a
+        # subsequent snapshot. All requests waiting for that next read share it.
+        if (
+            pending is None
+            or pending.task is None
+            or pending.task.done()
+            or (fresh and pending.started)
+        ):
+            pending = _DeviceSync(full=full)
+            pending.task = asyncio.create_task(self._perform_sync(device_id, pending))
+            self._device_syncs[device_id] = pending
+            self._sync_tasks.add(pending.task)
+            pending.task.add_done_callback(self._sync_tasks.discard)
+        elif full:
+            pending.full = True
+
+        task = pending.task
+        pending.waiters += 1
         try:
-            variables = await self.rest.get_variables(room_id)
-        except Exception as exc:
-            _LOGGER.warning("REST room status sync failed for %s: %s", room_id, type(exc).__name__)
-            return
-        snapshot = normalize_rest_variables(room_id, "roomdevice", variables)
-        current = self.state.snapshot(room_id)
+            return await asyncio.shield(task)
+        finally:
+            pending.waiters -= 1
+            if not pending.waiters and not task.done():
+                task.cancel()
+                if self._device_syncs.get(device_id) is pending:
+                    self._device_syncs.pop(device_id)
+
+    async def _perform_sync(self, device_id: int, pending: _DeviceSync) -> bool:
+        lock = self._device_read_locks.setdefault(device_id, asyncio.Lock())
+        try:
+            async with lock, self._read_slots:
+                async with self._read_rate_lock:
+                    while (remaining := self._next_read_at - time.perf_counter()) > 0:
+                        await asyncio.sleep(remaining)
+                    if self._stop_event.is_set() or device_id not in self.tracked_ids:
+                        return False
+                    pending.started = True
+                    baseline = self.state.revision
+                    self._next_read_at = time.perf_counter() + _REST_STATE_READ_INTERVAL
+                try:
+                    variables = await self.rest.get_variables(device_id)
+                except Exception as exc:
+                    _LOGGER.warning("REST state sync failed for %s: %s", device_id, type(exc).__name__)
+                    return False
+                if self._stop_event.is_set() or device_id not in self.tracked_ids:
+                    return False
+                event = normalize_rest_variables(
+                    device_id,
+                    self.inventory.proxy(device_id),
+                    variables,
+                    zigbee_climate=is_zigbee_climate_sensor(
+                        self.inventory.items.get(device_id, {})
+                    ),
+                )
+                if not pending.full:
+                    event = replace(event, changes=self._room_source_changes(event))
+                accepted = self.state.apply(event, only_if_unchanged_since=baseline)
+        finally:
+            if self._device_syncs.get(device_id) is pending:
+                self._device_syncs.pop(device_id)
+
+        if pending.full or accepted:
+            await self.events.publish(
+                replace(event, changes=accepted, authoritative=bool(accepted))
+            )
+        return bool(accepted)
+
+    def _room_source_changes(self, snapshot: NormalizedEvent) -> dict[str, Any]:
+        current = self.state.snapshot(snapshot.device_id)
         changes = {}
         for key in (
             "selected_source_id", "playing_audio_source_id", "is_on",
@@ -283,12 +365,7 @@ class Control4Transport:
             for key in ("volume_percent", "is_muted"):
                 if key in snapshot.changes:
                     changes[key] = snapshot.changes[key]
-        if not changes:
-            return
-        event = replace(snapshot, changes=changes)
-        accepted = self.state.apply(event, only_if_unchanged_since=baseline)
-        if accepted:
-            await self.events.publish(replace(event, changes=accepted))
+        return changes
 
     async def track_device(self, device_id: int, *, sync: bool = True) -> None:
         """Start routing a newly bound inventory item without reconnecting.
@@ -370,6 +447,8 @@ class Control4Transport:
                         await asyncio.wait_for(self._connect_event.wait(), timeout=20)
                     await self._wait_for_subscription()
                     await self.sync_all(reason="initial" if not self._ever_connected else "reconnect")
+                    if not self.connected:
+                        raise ConnectionError("Director disconnected during initial sync")
                     self._ever_connected = True
                     self._report_connection(True)
                     self._ready_event.set()
@@ -398,61 +477,86 @@ class Control4Transport:
             self._connected = False
             self._report_connection(False)
 
-    async def _watch_connection(self, token_expires_at: float) -> None:
-        zigbee_climate_ids = {
-            device_id for device_id in self.tracked_ids
-            if is_zigbee_climate_sensor(self.inventory.items[device_id])
-        }
-        zigbee_interval = (
-            _ZIGBEE_CLIMATE_REFRESH_SECONDS if zigbee_climate_ids else float("inf")
-        )
-        next_zigbee_refresh = time.monotonic() + zigbee_interval
-        next_reconcile = (
-            time.monotonic() + self.reconciliation_seconds
-            if self.reconciliation_seconds is not None
-            else float("inf")
-        )
-        while not self._stop_event.is_set():
-            now = time.monotonic()
-            refresh_at = token_expires_at - 300
-            if now >= refresh_at:
+    async def _reconcile_periodically(self, interval: float, *, zigbee_climate: bool) -> None:
+        """Repair one device per slot, without replaying missed slots in a burst."""
+        last_slot = time.monotonic()
+        last_device_id: int | None = None
+        while self.connected and not self._stop_event.is_set():
+            device_ids = sorted(
+                device_id for device_id in self.tracked_ids
+                if is_zigbee_climate_sensor(self.inventory.items[device_id]) == zigbee_climate
+            )
+            if not device_ids:
+                await asyncio.sleep(min(interval, 1.0))
+                last_slot = time.monotonic()
+                last_device_id = None
+                continue
+            spacing = interval / len(device_ids)
+            index = (
+                bisect_right(device_ids, last_device_id) % len(device_ids)
+                if last_device_id is not None else 0
+            )
+            device_id = device_ids[index]
+            await asyncio.sleep(max(0.0, last_slot + spacing - time.monotonic()))
+            if not self.connected or self._stop_event.is_set():
                 return
-            if not self._socket_active():
-                self._report_connection(False)
-                return  # rebuild if upstream omitted the disconnect callback
-            deadline = min(refresh_at, next_reconcile, next_zigbee_refresh)
-            timeout = min(1.0, max(0.1, deadline - now))
+            last_slot = time.monotonic()
+            last_device_id = device_id
             try:
-                await asyncio.wait_for(self._disconnect_event.wait(), timeout=timeout)
-                self._disconnect_event.clear()
-                if not self._connected:
-                    self._connect_event.clear()
-                    if not self._connected:
-                        try:
-                            await asyncio.wait_for(self._connect_event.wait(), timeout=30)
-                        except asyncio.TimeoutError:
-                            return  # create a fresh WebSocket and token
-                if self._connected:
-                    await self._wait_for_subscription()
-                    await self.sync_all(reason="reconnect")
-                    next_zigbee_refresh = time.monotonic() + zigbee_interval
-                    self._report_connection(True)
-            except asyncio.TimeoutError:
-                if not self._socket_active():
-                    self._report_connection(False)
-                    return
-                if time.monotonic() >= next_reconcile:
-                    await self.sync_all(reason="reconciliation")
+                await self._request_sync(device_id, full=True, fresh=False)
+            except Exception as exc:
+                _LOGGER.warning("Control4 periodic state sync failed: %s", type(exc).__name__)
+
+    async def _watch_connection(self, token_expires_at: float) -> None:
+        refresh_at = token_expires_at - 300
+        while not self._stop_event.is_set():
+            # Some Zigbee climate drivers do not notify Navigator on changes.
+            periodic = [asyncio.create_task(self._reconcile_periodically(
+                _ZIGBEE_CLIMATE_REFRESH_SECONDS, zigbee_climate=True
+            ))]
+            if self.reconciliation_seconds is not None:
+                periodic.append(asyncio.create_task(self._reconcile_periodically(
+                    self.reconciliation_seconds, zigbee_climate=False
+                )))
+            try:
+                while not self._stop_event.is_set():
                     now = time.monotonic()
-                    next_reconcile = now + (self.reconciliation_seconds or 0)
-                    next_zigbee_refresh = now + zigbee_interval
-                elif time.monotonic() >= next_zigbee_refresh:
-                    # This driver may update variables without a UI notification.
-                    with suppress(TimeoutError):
+                    if now >= refresh_at:
+                        return
+                    if not self._socket_active() and not self._disconnect_event.is_set():
+                        self._report_connection(False)
+                        return  # Rebuild if upstream omitted its disconnect callback.
+                    try:
                         await asyncio.wait_for(
-                            self._sync_devices(zigbee_climate_ids), timeout=10
+                            self._disconnect_event.wait(),
+                            timeout=min(1.0, refresh_at - now),
                         )
-                    next_zigbee_refresh = time.monotonic() + zigbee_interval
+                    except asyncio.TimeoutError:
+                        continue
+                    self._disconnect_event.clear()
+                    break
+            finally:
+                for task in periodic:
+                    task.cancel()
+                await asyncio.gather(*periodic, return_exceptions=True)
+
+            if self._stop_event.is_set():
+                return
+            if not self._connected:
+                self._connect_event.clear()
+                if not self._connected:
+                    timeout = min(30.0, refresh_at - time.monotonic())
+                    if timeout <= 0:
+                        return
+                    try:
+                        await asyncio.wait_for(self._connect_event.wait(), timeout)
+                    except asyncio.TimeoutError:
+                        return
+            await self._wait_for_subscription()
+            await self.sync_all(reason="reconnect")
+            if not self.connected:
+                return
+            self._report_connection(True)
 
     async def _wait_for_subscription(self, timeout: float = 15.0) -> None:
         """Wait for Director's subscription ID, not just Socket.IO connect.

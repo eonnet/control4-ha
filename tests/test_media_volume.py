@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from base64 import b64encode
 import unittest
+from unittest.mock import patch
 
 from control4_transport import Control4Transport, RoomVolumeCoordinator
 from test_client import FakeRest, FakeWebsocket
@@ -18,6 +19,12 @@ def room_variables(volume: int, muted: int, volume_device_id: int) -> list[dict]
 
 class RoomVolumeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        pace = patch(
+            "custom_components.control4_advanced.transport.client._REST_STATE_READ_INTERVAL",
+            0.0,
+        )
+        pace.start()
+        self.addCleanup(pace.stop)
         FakeWebsocket.instances.clear()
         FakeWebsocket.delay_subscription = False
         FakeWebsocket.silent_disconnect = False
@@ -86,6 +93,27 @@ class RoomVolumeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.room_reads(), before + 2)
         self.assertEqual(self.transport.state.snapshot(22)["volume_percent"], 40.0)
         self.assertFalse(self.transport.state.snapshot(22)["is_muted"])
+
+    async def test_source_fallback_shares_an_in_flight_full_room_read(self) -> None:
+        before = self.room_reads()
+        self.rest.read_started.clear()
+        self.rest.read_release = asyncio.Event()
+        self.rest.variables_by_id[22] = room_variables(28, 1, 623) + [
+            {"varName": "CURRENT_SELECTED_DEVICE", "value": "342"}
+        ]
+        full = asyncio.create_task(self.transport.sync_device(22))
+        await self.rest.read_started.wait()
+        source = asyncio.create_task(
+            self.transport.sync_room_source(22, fresh=False)
+        )
+        await asyncio.sleep(0)
+        self.rest.read_release.set()
+        await asyncio.gather(full, source)
+        self.assertEqual(self.room_reads(), before + 1)
+        state = self.transport.state.snapshot(22)
+        self.assertEqual(state["selected_source_id"], 342)
+        self.assertEqual(state["volume_percent"], 28.0)
+        self.assertTrue(state["is_muted"])
 
     async def test_sony_mirror_is_ignored_and_new_binding_is_followed(self) -> None:
         socket = FakeWebsocket.instances[-1]

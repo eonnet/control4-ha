@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import IntFlag, StrEnum
-import importlib
+import importlib.util
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -42,7 +42,15 @@ class FakeSelectEntity(FakeEntity):
 
 
 class FakeClimateEntity(FakeEntity):
-    pass
+    @property
+    def temperature_unit(self):
+        return self._attr_temperature_unit
+
+
+class FakeNativeClimateEntity(FakeEntity):
+    @property
+    def native_temperature_unit(self):
+        return self._attr_native_temperature_unit
 
 
 class FakeFeatures(IntFlag):
@@ -483,14 +491,42 @@ class ClimateHoldUITests(unittest.IsolatedAsyncioTestCase):
     async def test_other_thermostat_keeps_heat_setpoint_routing(self):
         self.states[2646].update({
             "hvac_mode": "HEAT", "heat_setpoint_c": 25.0,
-            "target_temperature_c": 22.0,
+            "target_temperature_c": 22.0, "current_temperature_c": 23.0,
         })
         living = self.climate.Control4Climate(self.runtime, self.items[2646])
+        self.assertEqual(living.temperature_unit, "°C")
+        self.assertEqual(living.current_temperature, 23.0)
         self.assertEqual(living.target_temperature, 25.0)
         await living.async_set_temperature(temperature=26)
         self.assertEqual(self.commands.sent, [
             ("setpoint", 2646, "HEAT", 26, "CELSIUS"),
         ])
+
+    async def test_native_climate_api_does_not_override_deprecated_members(self):
+        spec = importlib.util.spec_from_file_location(
+            f"{self.climate.__package__}._native_climate_test", self.climate.__file__
+        )
+        assert spec is not None and spec.loader is not None
+        climate_module = importlib.util.module_from_spec(spec)
+        with patch.object(
+            sys.modules["homeassistant.components.climate"],
+            "ClimateEntity",
+            FakeNativeClimateEntity,
+        ):
+            spec.loader.exec_module(climate_module)
+
+        self.states[2646].update({
+            "hvac_mode": "HEAT", "heat_setpoint_c": 25.0, "current_temperature_c": 23.0,
+        })
+        climate_class = climate_module.Control4Climate
+        living = climate_class(self.runtime, self.items[2646])
+        self.assertEqual(living.native_temperature_unit, "°C")
+        self.assertEqual(living.native_current_temperature, 23.0)
+        self.assertEqual(living.native_target_temperature, 25.0)
+        self.states[2646]["heat_setpoint_c"] = 24.0
+        self.assertEqual(living.native_target_temperature, 24.0)
+        for name in ("_attr_temperature_unit", "current_temperature", "target_temperature"):
+            self.assertNotIn(name, vars(climate_class))
 
 
 if __name__ == "__main__":

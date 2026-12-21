@@ -49,7 +49,7 @@ async def async_setup_entry(
 class Control4Climate(Control4Entity, ClimateEntity):
     """Expose advertised Celsius, preset, and fan controls with hold status."""
 
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 1.0
     _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
 
@@ -135,7 +135,7 @@ class Control4Climate(Control4Entity, ClimateEntity):
         return WIRE_MODES.get(raw) if isinstance(raw, str) else None
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         return self.state_data.get("current_temperature_c")
 
     @property
@@ -143,7 +143,7 @@ class Control4Climate(Control4Entity, ClimateEntity):
         return self.state_data.get("current_humidity")
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         state = self.state_data
         if state.get("setpoint_profile") == "SINGLE" and self.hvac_mode in MODE_COMMAND_KIND:
             return state.get("target_temperature_c")
@@ -154,6 +154,12 @@ class Control4Climate(Control4Entity, ClimateEntity):
         if self.hvac_mode == HVACMode.AUTO:
             return state.get("target_temperature_c")
         return None
+
+    # Home Assistant releases before 2026.11 read the legacy attributes.
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        _attr_temperature_unit = _attr_native_temperature_unit
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
 
     @property
     def min_temp(self) -> float:
